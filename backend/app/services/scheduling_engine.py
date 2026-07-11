@@ -1,32 +1,19 @@
-"""Scheduling Engine for CSMS.
+"""Advanced scheduling engine with conflict detection and optimization."""
 
-This module handles the core scheduling logic including:
-- Schedule generation and optimization
-- Conflict detection and resolution
-- Resource allocation and balancing
-"""
-
-import logging
+import asyncio
 from datetime import datetime, time, timedelta
-from typing import Dict, List, Optional, Tuple
+from typing import List, Dict, Tuple, Optional
+from dataclasses import dataclass
 from enum import Enum
+import logging
 
-from sqlalchemy.orm import Session
-
-from app.models import (
-    Schedule,
-    Conflict,
-    Instructor,
-    Room,
-    Course,
-    Section,
-    Semester,
-)
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
 
-class ConflictType(str, Enum):
+class ConflictType(Enum):
     """Types of scheduling conflicts."""
     INSTRUCTOR_OVERLAP = "instructor_overlap"
     ROOM_OVERLAP = "room_overlap"
@@ -36,540 +23,501 @@ class ConflictType(str, Enum):
     OTHER = "other"
 
 
-class OptimizationStrategy(str, Enum):
-    """Schedule optimization strategies."""
-    BALANCED = "balanced"
-    COMPACT = "compact"
-    INSTRUCTOR_PREFERRED = "instructor_preferred"
-    ROOM_OPTIMIZED = "room_optimized"
+@dataclass
+class TimeSlot:
+    """Represents a time slot for scheduling."""
+    day_of_week: int  # 0-6 (Monday-Sunday)
+    start_time: time
+    end_time: time
+
+    def overlaps_with(self, other: "TimeSlot") -> bool:
+        """Check if this slot overlaps with another."""
+        if self.day_of_week != other.day_of_week:
+            return False
+        return self.start_time < other.end_time and other.start_time < self.end_time
+
+    def duration_minutes(self) -> int:
+        """Get duration in minutes."""
+        start_mins = self.start_time.hour * 60 + self.start_time.minute
+        end_mins = self.end_time.hour * 60 + self.end_time.minute
+        return end_mins - start_mins
+
+
+@dataclass
+class Conflict:
+    """Represents a scheduling conflict."""
+    conflict_type: ConflictType
+    schedule_ids: List[int]
+    description: str
+    resolution_suggestion: Optional[str] = None
+    severity: int = 1  # 1-5, where 5 is critical
 
 
 class SchedulingEngine:
-    """Core scheduling engine for CSMS."""
+    """Advanced scheduling engine for class scheduling."""
 
-    def __init__(self, db: Session):
-        """Initialize scheduling engine.
-        
-        Args:
-            db: Database session
-        """
+    def __init__(self, db: AsyncSession):
+        """Initialize scheduling engine."""
         self.db = db
         self.conflicts: List[Conflict] = []
 
-    def generate_schedule(
+    async def detect_conflicts(self, schedule_id: int) -> List[Conflict]:
+        """Detect all conflicts for a given schedule."""
+        from app.models.schedule import Schedule
+        from app.models.instructor import Instructor
+        from app.models.room import Room
+
+        # Get the schedule
+        stmt = select(Schedule).where(Schedule.id == schedule_id)
+        result = await self.db.execute(stmt)
+        schedule = result.scalar_one_or_none()
+
+        if not schedule:
+            return []
+
+        conflicts = []
+
+        # Check instructor overlap
+        instructor_conflicts = await self._check_instructor_overlap(schedule)
+        conflicts.extend(instructor_conflicts)
+
+        # Check room overlap
+        room_conflicts = await self._check_room_overlap(schedule)
+        conflicts.extend(room_conflicts)
+
+        # Check section overlap
+        section_conflicts = await self._check_section_overlap(schedule)
+        conflicts.extend(section_conflicts)
+
+        # Check instructor overload
+        overload_conflicts = await self._check_instructor_overload(schedule)
+        conflicts.extend(overload_conflicts)
+
+        # Check room capacity
+        capacity_conflicts = await self._check_room_capacity(schedule)
+        conflicts.extend(capacity_conflicts)
+
+        self.conflicts = conflicts
+        return conflicts
+
+    async def _check_instructor_overlap(self, schedule) -> List[Conflict]:
+        """Check if instructor has overlapping classes."""
+        from app.models.schedule import Schedule
+
+        stmt = select(Schedule).where(
+            Schedule.instructor_id == schedule.instructor_id,
+            Schedule.semester_id == schedule.semester_id,
+            Schedule.id != schedule.id,
+            Schedule.day_of_week == schedule.day_of_week,
+        )
+        result = await self.db.execute(stmt)
+        other_schedules = result.scalars().all()
+
+        conflicts = []
+        slot1 = TimeSlot(schedule.day_of_week, schedule.start_time, schedule.end_time)
+
+        for other in other_schedules:
+            slot2 = TimeSlot(other.day_of_week, other.start_time, other.end_time)
+            if slot1.overlaps_with(slot2):
+                conflict = Conflict(
+                    conflict_type=ConflictType.INSTRUCTOR_OVERLAP,
+                    schedule_ids=[schedule.id, other.id],
+                    description=f"Instructor {schedule.instructor.user.first_name} "
+                    f"has overlapping classes",
+                    resolution_suggestion="Reschedule one of the classes to a different time",
+                    severity=5,
+                )
+                conflicts.append(conflict)
+
+        return conflicts
+
+    async def _check_room_overlap(self, schedule) -> List[Conflict]:
+        """Check if room is double-booked."""
+        from app.models.schedule import Schedule
+
+        stmt = select(Schedule).where(
+            Schedule.room_id == schedule.room_id,
+            Schedule.semester_id == schedule.semester_id,
+            Schedule.id != schedule.id,
+            Schedule.day_of_week == schedule.day_of_week,
+        )
+        result = await self.db.execute(stmt)
+        other_schedules = result.scalars().all()
+
+        conflicts = []
+        slot1 = TimeSlot(schedule.day_of_week, schedule.start_time, schedule.end_time)
+
+        for other in other_schedules:
+            slot2 = TimeSlot(other.day_of_week, other.start_time, other.end_time)
+            if slot1.overlaps_with(slot2):
+                conflict = Conflict(
+                    conflict_type=ConflictType.ROOM_OVERLAP,
+                    schedule_ids=[schedule.id, other.id],
+                    description=f"Room {schedule.room.code} is double-booked",
+                    resolution_suggestion="Move one class to a different room or time",
+                    severity=5,
+                )
+                conflicts.append(conflict)
+
+        return conflicts
+
+    async def _check_section_overlap(self, schedule) -> List[Conflict]:
+        """Check if section has overlapping classes."""
+        from app.models.schedule import Schedule
+
+        stmt = select(Schedule).where(
+            Schedule.section_id == schedule.section_id,
+            Schedule.semester_id == schedule.semester_id,
+            Schedule.id != schedule.id,
+            Schedule.day_of_week == schedule.day_of_week,
+        )
+        result = await self.db.execute(stmt)
+        other_schedules = result.scalars().all()
+
+        conflicts = []
+        slot1 = TimeSlot(schedule.day_of_week, schedule.start_time, schedule.end_time)
+
+        for other in other_schedules:
+            slot2 = TimeSlot(other.day_of_week, other.start_time, other.end_time)
+            if slot1.overlaps_with(slot2):
+                conflict = Conflict(
+                    conflict_type=ConflictType.SECTION_OVERLAP,
+                    schedule_ids=[schedule.id, other.id],
+                    description=f"Section {schedule.section.code} has students "
+                    f"in overlapping classes",
+                    resolution_suggestion="Reschedule one of the classes",
+                    severity=5,
+                )
+                conflicts.append(conflict)
+
+        return conflicts
+
+    async def _check_instructor_overload(self, schedule) -> List[Conflict]:
+        """Check if instructor exceeds maximum teaching hours."""
+        from app.models.schedule import Schedule
+
+        stmt = select(Schedule).where(
+            Schedule.instructor_id == schedule.instructor_id,
+            Schedule.semester_id == schedule.semester_id,
+        )
+        result = await self.db.execute(stmt)
+        schedules = result.scalars().all()
+
+        total_hours = sum(
+            s.course.hours_per_week for s in schedules
+        )
+        max_hours = schedule.instructor.max_hours_per_week
+
+        conflicts = []
+        if total_hours > max_hours:
+            conflict = Conflict(
+                conflict_type=ConflictType.INSTRUCTOR_OVERLOAD,
+                schedule_ids=[schedule.id],
+                description=f"Instructor {schedule.instructor.user.first_name} "
+                f"exceeds maximum hours ({total_hours}/{max_hours})",
+                resolution_suggestion="Assign some courses to another instructor",
+                severity=4,
+            )
+            conflicts.append(conflict)
+
+        return conflicts
+
+    async def _check_room_capacity(self, schedule) -> List[Conflict]:
+        """Check if class size exceeds room capacity."""
+        section_size = schedule.section.current_enrollment
+        room_capacity = schedule.room.capacity
+
+        conflicts = []
+        if section_size > room_capacity:
+            conflict = Conflict(
+                conflict_type=ConflictType.ROOM_CAPACITY,
+                schedule_ids=[schedule.id],
+                description=f"Section size ({section_size}) exceeds room capacity "
+                f"({room_capacity})",
+                resolution_suggestion="Use a larger room or split the section",
+                severity=3,
+            )
+            conflicts.append(conflict)
+
+        return conflicts
+
+    async def generate_optimal_schedule(
         self,
         semester_id: int,
-        strategy: OptimizationStrategy = OptimizationStrategy.BALANCED,
-    ) -> Tuple[int, List[str]]:
-        """Generate schedule for a semester.
-        
-        Args:
-            semester_id: Semester to schedule
-            strategy: Optimization strategy to use
-            
-        Returns:
-            Tuple of (schedules_created, warnings)
+        strategy: str = "balanced",
+    ) -> Dict:
+        """Generate an optimal schedule using given strategy.
+
+        Strategies:
+        - balanced: Even distribution of classes across days/times
+        - compact: Minimize gaps between classes
+        - instructor_preferred: Follow instructor preferences
         """
-        logger.info(f"Starting schedule generation for semester {semester_id}")
-        
-        # Fetch semester and related data
-        semester = self.db.query(Semester).filter(
-            Semester.id == semester_id
-        ).first()
-        
-        if not semester:
-            raise ValueError(f"Semester {semester_id} not found")
-        
-        # Get all sections that need scheduling
-        sections = self.db.query(Section).all()
-        warnings = []
-        schedules_created = 0
-        
-        # For each section, schedule their courses
+        from app.models.schedule import Schedule
+        from app.models.section import Section
+        from app.models.course import Course
+        from app.models.instructor import Instructor
+        from app.models.room import Room
+
+        # Fetch all data
+        stmt = select(Section).where(Section.id.in_([
+            r[0] for r in await self.db.execute(
+                select(Section.id)
+            )
+        ]))
+        result = await self.db.execute(stmt)
+        sections = result.scalars().all()
+
+        generated_schedules = []
+        unscheduled = []
+
         for section in sections:
-            try:
-                created = self._schedule_section(
-                    section, semester, strategy
-                )
-                schedules_created += created
-            except Exception as e:
-                warning = f"Failed to schedule section {section.code}: {str(e)}"
-                logger.warning(warning)
-                warnings.append(warning)
-        
-        # Detect and report conflicts
-        self.detect_all_conflicts(semester_id)
-        
-        logger.info(
-            f"Schedule generation complete. "
-            f"Created {schedules_created} schedules. "
-            f"Found {len(self.conflicts)} conflicts."
-        )
-        
-        return schedules_created, warnings
+            # Get courses for this section's program
+            course_stmt = select(Course).where(
+                Course.program_id == section.program_id
+            )
+            course_result = await self.db.execute(course_stmt)
+            courses = course_result.scalars().all()
 
-    def _schedule_section(
-        self,
-        section: Section,
-        semester: Semester,
-        strategy: OptimizationStrategy,
-    ) -> int:
-        """Schedule courses for a section.
-        
-        Args:
-            section: Section to schedule
-            semester: Semester for scheduling
-            strategy: Optimization strategy
-            
-        Returns:
-            Number of schedules created
-        """
-        schedules_created = 0
-        
-        # Get courses in section's program
-        courses = self.db.query(Course).filter(
-            Course.program_id == section.program_id
-        ).all()
-        
-        # For each course, find instructor and room
-        for course in courses:
-            # Find available instructor
-            instructor = self._find_available_instructor(
-                course, semester, strategy
-            )
-            
-            if not instructor:
-                logger.warning(
-                    f"No available instructor for {course.code}"
+            for course in courses:
+                # Find available instructor
+                instructor = await self._find_available_instructor(
+                    course, semester_id
                 )
-                continue
-            
-            # Find available room and time slot
-            room, day, start_time, end_time = self._find_available_slot(
-                course, semester, strategy
-            )
-            
-            if not room:
-                logger.warning(
-                    f"No available room/time for {course.code}"
-                )
-                continue
-            
-            # Create schedule
-            schedule = Schedule(
-                code=f"{course.code}-{section.code}-{day}",
-                semester_id=semester.id,
-                section_id=section.id,
-                course_id=course.id,
-                instructor_id=instructor.id,
-                room_id=room.id,
-                day_of_week=day,
-                start_time=start_time,
-                end_time=end_time,
-                status="draft",
-                has_conflict=False,
-            )
-            
-            self.db.add(schedule)
-            schedules_created += 1
-        
-        self.db.commit()
-        return schedules_created
-
-    def _find_available_instructor(
-        self,
-        course: Course,
-        semester: Semester,
-        strategy: OptimizationStrategy,
-    ) -> Optional[Instructor]:
-        """Find an available instructor for a course.
-        
-        Args:
-            course: Course needing instructor
-            semester: Semester for scheduling
-            strategy: Selection strategy
-            
-        Returns:
-            Available instructor or None
-        """
-        instructors = self.db.query(Instructor).all()
-        
-        for instructor in instructors:
-            # Check if instructor is available
-            if not self._is_instructor_available(
-                instructor, course, semester
-            ):
-                continue
-            
-            # Check if instructor won't be overloaded
-            if strategy == OptimizationStrategy.BALANCED:
-                if instructor.current_load + course.hours_per_week > instructor.max_hours_per_week:
+                if not instructor:
+                    unscheduled.append({
+                        "section_id": section.id,
+                        "course_id": course.id,
+                        "reason": "No available instructor",
+                    })
                     continue
-            
-            return instructor
-        
+
+                # Find available room
+                room = await self._find_available_room(
+                    course, section
+                )
+                if not room:
+                    unscheduled.append({
+                        "section_id": section.id,
+                        "course_id": course.id,
+                        "reason": "No available room",
+                    })
+                    continue
+
+                # Find available time slot
+                time_slot = await self._find_available_timeslot(
+                    instructor, room, course, strategy
+                )
+                if not time_slot:
+                    unscheduled.append({
+                        "section_id": section.id,
+                        "course_id": course.id,
+                        "reason": "No available time slot",
+                    })
+                    continue
+
+                # Create schedule
+                schedule = Schedule(
+                    code=self._generate_schedule_code(course, section),
+                    semester_id=semester_id,
+                    section_id=section.id,
+                    course_id=course.id,
+                    instructor_id=instructor.id,
+                    room_id=room.id,
+                    day_of_week=time_slot.day_of_week,
+                    start_time=time_slot.start_time,
+                    end_time=time_slot.end_time,
+                    status="draft",
+                )
+                generated_schedules.append(schedule)
+
+        return {
+            "generated": len(generated_schedules),
+            "unscheduled": unscheduled,
+            "schedules": generated_schedules,
+        }
+
+    async def _find_available_instructor(
+        self, course, semester_id
+    ) -> Optional:
+        """Find an available instructor for a course."""
+        from app.models.instructor import Instructor
+        from app.models.schedule import Schedule
+
+        stmt = select(Instructor).where(
+            Instructor.department == course.program.department
+        )
+        result = await self.db.execute(stmt)
+        instructors = result.scalars().all()
+
+        for instructor in instructors:
+            # Check if under max hours
+            schedule_stmt = select(Schedule).where(
+                Schedule.instructor_id == instructor.id,
+                Schedule.semester_id == semester_id,
+            )
+            sched_result = await self.db.execute(schedule_stmt)
+            schedules = sched_result.scalars().all()
+
+            total_hours = sum(
+                s.course.hours_per_week for s in schedules
+            )
+            if total_hours + course.hours_per_week <= instructor.max_hours_per_week:
+                return instructor
+
         return None
 
-    def _is_instructor_available(
-        self,
-        instructor: Instructor,
-        course: Course,
-        semester: Semester,
-    ) -> bool:
-        """Check if instructor is available for a course.
-        
-        Args:
-            instructor: Instructor to check
-            course: Course to teach
-            semester: Semester
-            
-        Returns:
-            True if available, False otherwise
-        """
-        # Check if instructor specializes in this course (can be relaxed)
-        if instructor.specialization and course.title:
-            if instructor.specialization.lower() not in course.title.lower():
-                # Not specialized, but allow if no conflicts
-                pass
-        
-        # Check for existing schedules
-        existing = self.db.query(Schedule).filter(
-            Schedule.instructor_id == instructor.id,
-            Schedule.semester_id == semester.id,
-        ).count()
-        
-        # Allow if load is reasonable
-        return existing < 5  # Max 5 classes per instructor per semester
+    async def _find_available_room(
+        self, course, section
+    ) -> Optional:
+        """Find an available room suitable for the course."""
+        from app.models.room import Room
 
-    def _find_available_slot(
-        self,
-        course: Course,
-        semester: Semester,
-        strategy: OptimizationStrategy,
-    ) -> Tuple[Optional[object], int, time, time]:
-        """Find available room and time slot for a course.
-        
-        Args:
-            course: Course needing slot
-            semester: Semester
-            strategy: Selection strategy
-            
-        Returns:
-            Tuple of (room, day_of_week, start_time, end_time) or (None, ...)
-        """
-        rooms = self.db.query(Room).filter(
-            Room.capacity >= 30  # Assume typical class size
-        ).all()
-        
-        # Try different time slots
-        for day in range(5):  # Monday-Friday
-            for hour in range(8, 17):  # 8 AM to 5 PM
-                start_time = time(hour, 0)
-                end_time = time(hour + 1, 30)  # 1.5 hour class
-                
-                # Find room available at this time
-                for room in rooms:
-                    if self._is_slot_available(
-                        room, day, start_time, end_time, semester
-                    ):
-                        return room, day, start_time, end_time
-        
-        return None, 0, time(8, 0), time(9, 30)
-
-    def _is_slot_available(
-        self,
-        room: object,
-        day: int,
-        start_time: time,
-        end_time: time,
-        semester: object,
-    ) -> bool:
-        """Check if a room/time slot is available.
-        
-        Args:
-            room: Room to check
-            day: Day of week (0-4)
-            start_time: Start time
-            end_time: End time
-            semester: Semester
-            
-        Returns:
-            True if available, False otherwise
-        """
-        # Check for existing schedules in this room at this time
-        conflicts = self.db.query(Schedule).filter(
-            Schedule.room_id == room.id,
-            Schedule.day_of_week == day,
-            Schedule.semester_id == semester.id,
-            Schedule.start_time < end_time,
-            Schedule.end_time > start_time,
-        ).count()
-        
-        return conflicts == 0
-
-    def detect_all_conflicts(self, semester_id: int) -> List[Conflict]:
-        """Detect all conflicts in a semester.
-        
-        Args:
-            semester_id: Semester to check
-            
-        Returns:
-            List of detected conflicts
-        """
-        self.conflicts = []
-        schedules = self.db.query(Schedule).filter(
-            Schedule.semester_id == semester_id
-        ).all()
-        
-        for schedule in schedules:
-            self._check_schedule_conflicts(schedule)
-        
-        logger.info(f"Detected {len(self.conflicts)} conflicts")
-        return self.conflicts
-
-    def _check_schedule_conflicts(self, schedule: Schedule) -> None:
-        """Check a schedule for conflicts.
-        
-        Args:
-            schedule: Schedule to check
-        """
-        # Check instructor overlap
-        if self._has_instructor_overlap(schedule):
-            self._create_conflict(
-                schedule,
-                ConflictType.INSTRUCTOR_OVERLAP,
-                "Instructor has overlapping classes",
-            )
-        
-        # Check room overlap
-        if self._has_room_overlap(schedule):
-            self._create_conflict(
-                schedule,
-                ConflictType.ROOM_OVERLAP,
-                "Room is double-booked",
-            )
-        
-        # Check section overlap
-        if self._has_section_overlap(schedule):
-            self._create_conflict(
-                schedule,
-                ConflictType.SECTION_OVERLAP,
-                "Section has overlapping classes",
-            )
-        
-        # Check instructor overload
-        if self._is_instructor_overloaded(schedule):
-            self._create_conflict(
-                schedule,
-                ConflictType.INSTRUCTOR_OVERLOAD,
-                "Instructor exceeds maximum hours",
-            )
-        
-        # Check room capacity
-        if schedule.room.capacity < 30:  # Typical class size
-            self._create_conflict(
-                schedule,
-                ConflictType.ROOM_CAPACITY,
-                "Room capacity is too small for class",
-            )
-
-    def _has_instructor_overlap(self, schedule: Schedule) -> bool:
-        """Check if instructor has overlapping schedule.
-        
-        Args:
-            schedule: Schedule to check
-            
-        Returns:
-            True if overlap exists, False otherwise
-        """
-        overlaps = self.db.query(Schedule).filter(
-            Schedule.instructor_id == schedule.instructor_id,
-            Schedule.day_of_week == schedule.day_of_week,
-            Schedule.id != schedule.id,
-            Schedule.start_time < schedule.end_time,
-            Schedule.end_time > schedule.start_time,
-        ).count()
-        
-        return overlaps > 0
-
-    def _has_room_overlap(self, schedule: Schedule) -> bool:
-        """Check if room has overlapping schedule.
-        
-        Args:
-            schedule: Schedule to check
-            
-        Returns:
-            True if overlap exists, False otherwise
-        """
-        overlaps = self.db.query(Schedule).filter(
-            Schedule.room_id == schedule.room_id,
-            Schedule.day_of_week == schedule.day_of_week,
-            Schedule.id != schedule.id,
-            Schedule.start_time < schedule.end_time,
-            Schedule.end_time > schedule.start_time,
-        ).count()
-        
-        return overlaps > 0
-
-    def _has_section_overlap(self, schedule: Schedule) -> bool:
-        """Check if section has overlapping schedule.
-        
-        Args:
-            schedule: Schedule to check
-            
-        Returns:
-            True if overlap exists, False otherwise
-        """
-        overlaps = self.db.query(Schedule).filter(
-            Schedule.section_id == schedule.section_id,
-            Schedule.day_of_week == schedule.day_of_week,
-            Schedule.id != schedule.id,
-            Schedule.start_time < schedule.end_time,
-            Schedule.end_time > schedule.start_time,
-        ).count()
-        
-        return overlaps > 0
-
-    def _is_instructor_overloaded(self, schedule: Schedule) -> bool:
-        """Check if instructor is overloaded.
-        
-        Args:
-            schedule: Schedule to check
-            
-        Returns:
-            True if overloaded, False otherwise
-        """
-        instructor = schedule.instructor
-        total_hours = 0
-        
-        schedules = self.db.query(Schedule).filter(
-            Schedule.instructor_id == instructor.id,
-            Schedule.semester_id == schedule.semester_id,
-        ).all()
-        
-        for s in schedules:
-            total_hours += s.course.hours_per_week
-        
-        return total_hours > instructor.max_hours_per_week
-
-    def _create_conflict(
-        self,
-        schedule: Schedule,
-        conflict_type: ConflictType,
-        description: str,
-    ) -> None:
-        """Create a conflict record.
-        
-        Args:
-            schedule: Schedule with conflict
-            conflict_type: Type of conflict
-            description: Conflict description
-        """
-        # Check if conflict already exists
-        existing = self.db.query(Conflict).filter(
-            Conflict.schedule_id == schedule.id,
-            Conflict.conflict_type == conflict_type,
-        ).first()
-        
-        if existing:
-            return
-        
-        conflict = Conflict(
-            schedule_id=schedule.id,
-            conflict_type=conflict_type,
-            description=description,
-            resolution_suggestion=self._get_suggestion(conflict_type),
-            is_resolved=False,
+        # Find rooms with sufficient capacity
+        stmt = select(Room).where(
+            Room.capacity >= section.capacity,
+            Room.is_lab == course.is_lab,
         )
-        
-        self.db.add(conflict)
-        schedule.has_conflict = True
-        self.db.commit()
-        
-        self.conflicts.append(conflict)
-        logger.warning(f"Conflict detected: {description}")
+        result = await self.db.execute(stmt)
+        return result.scalars().first()
 
-    def _get_suggestion(self, conflict_type: ConflictType) -> str:
-        """Get resolution suggestion for a conflict type.
-        
-        Args:
-            conflict_type: Type of conflict
-            
-        Returns:
-            Suggested resolution
-        """
-        suggestions = {
-            ConflictType.INSTRUCTOR_OVERLAP: "Reassign one class to a different instructor",
-            ConflictType.ROOM_OVERLAP: "Move one class to a different room or time",
-            ConflictType.SECTION_OVERLAP: "Adjust section schedule or split section",
-            ConflictType.INSTRUCTOR_OVERLOAD: "Reassign classes to reduce instructor load",
-            ConflictType.ROOM_CAPACITY: "Move class to larger room or split section",
-            ConflictType.OTHER: "Manual review required",
-        }
-        return suggestions.get(conflict_type, "Manual review required")
+    async def _find_available_timeslot(
+        self, instructor, room, course, strategy: str
+    ) -> Optional[TimeSlot]:
+        """Find an available time slot using given strategy."""
+        from app.models.schedule import Schedule
 
-    def resolve_conflict(
-        self,
-        conflict_id: int,
-        resolution: str,
-    ) -> bool:
-        """Resolve a conflict.
-        
-        Args:
-            conflict_id: Conflict to resolve
-            resolution: Resolution action
-            
-        Returns:
-            True if resolved successfully, False otherwise
-        """
-        conflict = self.db.query(Conflict).filter(
-            Conflict.id == conflict_id
-        ).first()
-        
-        if not conflict:
-            return False
-        
-        conflict.is_resolved = True
-        self.db.commit()
-        logger.info(f"Conflict {conflict_id} resolved: {resolution}")
-        
-        return True
+        # Generate candidate slots based on strategy
+        if strategy == "compact":
+            candidates = self._generate_compact_slots()
+        elif strategy == "instructor_preferred":
+            candidates = self._generate_preferred_slots()
+        else:  # balanced
+            candidates = self._generate_balanced_slots()
 
-    def get_schedule_statistics(self, semester_id: int) -> Dict:
-        """Get schedule statistics for a semester.
-        
-        Args:
-            semester_id: Semester to analyze
-            
-        Returns:
-            Dictionary of statistics
-        """
-        schedules = self.db.query(Schedule).filter(
-            Schedule.semester_id == semester_id
-        ).all()
-        
-        conflicts = self.db.query(Conflict).filter(
-            Conflict.schedule_id.in_([s.id for s in schedules])
-        ).all()
-        
-        instructors = self.db.query(Instructor).all()
-        rooms = self.db.query(Room).all()
-        
-        # Calculate metrics
-        total_schedules = len(schedules)
-        total_conflicts = len(conflicts)
-        conflict_rate = (total_conflicts / max(total_schedules, 1)) * 100
-        
-        avg_instructor_load = sum(
-            i.current_load for i in instructors
-        ) / max(len(instructors), 1)
-        
-        return {
-            "total_schedules": total_schedules,
-            "total_conflicts": total_conflicts,
-            "conflict_rate": conflict_rate,
-            "unresolved_conflicts": sum(1 for c in conflicts if not c.is_resolved),
-            "average_instructor_load": avg_instructor_load,
-            "total_instructors": len(instructors),
-            "total_rooms": len(rooms),
-        }
+        for slot in candidates:
+            # Check if slot is free for instructor
+            instructor_stmt = select(Schedule).where(
+                Schedule.instructor_id == instructor.id,
+                Schedule.day_of_week == slot.day_of_week,
+            )
+            instructor_result = await self.db.execute(instructor_stmt)
+            instructor_schedules = instructor_result.scalars().all()
+
+            instructor_free = all(
+                not slot.overlaps_with(
+                    TimeSlot(s.day_of_week, s.start_time, s.end_time)
+                )
+                for s in instructor_schedules
+            )
+
+            if not instructor_free:
+                continue
+
+            # Check if slot is free for room
+            room_stmt = select(Schedule).where(
+                Schedule.room_id == room.id,
+                Schedule.day_of_week == slot.day_of_week,
+            )
+            room_result = await self.db.execute(room_stmt)
+            room_schedules = room_result.scalars().all()
+
+            room_free = all(
+                not slot.overlaps_with(
+                    TimeSlot(s.day_of_week, s.start_time, s.end_time)
+                )
+                for s in room_schedules
+            )
+
+            if room_free:
+                return slot
+
+        return None
+
+    def _generate_balanced_slots(self) -> List[TimeSlot]:
+        """Generate balanced time slots (even distribution)."""
+        slots = []
+        hours = [9, 10, 11, 13, 14, 15, 16]  # 9AM-5PM with lunch break
+        for day in range(5):  # Monday-Friday
+            for hour in hours:
+                slots.append(
+                    TimeSlot(
+                        day_of_week=day,
+                        start_time=time(hour, 0),
+                        end_time=time(hour + 1, 30),
+                    )
+                )
+        return slots
+
+    def _generate_compact_slots(self) -> List[TimeSlot]:
+        """Generate compact time slots (minimize gaps)."""
+        slots = []
+        hours = [9, 10, 11, 13, 14, 15]  # Compact schedule
+        for day in range(5):
+            for hour in hours:
+                slots.append(
+                    TimeSlot(
+                        day_of_week=day,
+                        start_time=time(hour, 0),
+                        end_time=time(hour + 1, 30),
+                    )
+                )
+        return slots
+
+    def _generate_preferred_slots(self) -> List[TimeSlot]:
+        """Generate slots based on preferences."""
+        # Prioritize morning and early afternoon
+        slots = []
+        preferred_hours = [9, 10, 13, 14]  # Morning and early afternoon
+        for day in range(5):
+            for hour in preferred_hours:
+                slots.append(
+                    TimeSlot(
+                        day_of_week=day,
+                        start_time=time(hour, 0),
+                        end_time=time(hour + 1, 30),
+                    )
+                )
+        return slots
+
+    def _generate_schedule_code(self, course, section: str) -> str:
+        """Generate unique schedule code."""
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        return f"{course.code}-{section.code}-{timestamp}"
+
+    async def get_ai_suggestions(
+        self, conflict: Conflict
+    ) -> List[str]:
+        """Get AI-powered suggestions for resolving conflicts."""
+        suggestions = []
+
+        if conflict.conflict_type == ConflictType.INSTRUCTOR_OVERLAP:
+            suggestions = [
+                "Move one class to a different time slot",
+                "Split the course across two instructors",
+                "Offer the course at a different time",
+                "Combine sections and find larger room",
+            ]
+        elif conflict.conflict_type == ConflictType.ROOM_OVERLAP:
+            suggestions = [
+                "Assign different room with same capacity",
+                "Move one class to different time",
+                "Use virtual/hybrid delivery for one class",
+                "Split class into two time slots",
+            ]
+        elif conflict.conflict_type == ConflictType.INSTRUCTOR_OVERLOAD:
+            suggestions = [
+                "Assign some courses to another instructor",
+                "Reduce course load for this semester",
+                "Hire additional instructor",
+                "Offer online section to distribute load",
+            ]
+        elif conflict.conflict_type == ConflictType.ROOM_CAPACITY:
+            suggestions = [
+                "Use a larger room",
+                "Split section into two smaller classes",
+                "Offer online/hybrid option",
+                "Use multiple rooms and rotate students",
+            ]
+
+        return suggestions

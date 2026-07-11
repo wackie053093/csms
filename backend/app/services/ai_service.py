@@ -1,349 +1,235 @@
-"""AI Integration service for CSMS.
+"""AI-powered services for scheduling optimization and suggestions."""
 
-Provides AI-powered features like schedule optimization and conflict resolution.
-"""
-
-import logging
-from typing import List, Dict, Optional
 import os
-
-from sqlalchemy.orm import Session
-
-from app.models import Schedule, Conflict, Instructor
+import asyncio
+from typing import List, Dict, Optional
+import logging
 
 logger = logging.getLogger(__name__)
 
 
 class AIService:
-    """AI service for CSMS features."""
+    """AI service for scheduling optimization and suggestions."""
 
-    def __init__(self, db: Session, api_key: Optional[str] = None):
+    def __init__(self, api_key: Optional[str] = None):
         """Initialize AI service.
-        
+
         Args:
-            db: Database session
-            api_key: OpenAI API key (if not in env)
+            api_key: OpenAI API key. If None, uses OPENAI_API_KEY env var.
         """
-        self.db = db
         self.api_key = api_key or os.getenv("OPENAI_API_KEY")
-        self.enabled = self.api_key is not None
-        
+        self.enabled = bool(self.api_key)
+
         if self.enabled:
             try:
                 import openai
-                openai.api_key = self.api_key
-                self.client = openai
+                self.client = openai.AsyncOpenAI(api_key=self.api_key)
             except ImportError:
-                logger.warning("OpenAI library not installed")
+                logger.warning("OpenAI library not installed. AI features disabled.")
                 self.enabled = False
 
-    def optimize_schedule(
-        self,
-        semester_id: int,
-        priority: str = "balance",
+    async def suggest_schedule_optimization(
+        self, current_load: Dict, constraints: Dict
     ) -> Dict:
-        """Optimize schedule using AI.
-        
+        """Suggest schedule optimizations using AI.
+
         Args:
-            semester_id: Semester to optimize
-            priority: Optimization priority (balance, efficiency, instructor_preference)
-            
+            current_load: Current scheduling metrics
+            constraints: System constraints
+
         Returns:
-            Optimization results
+            Optimization suggestions
         """
         if not self.enabled:
-            return {"status": "disabled", "message": "AI features not enabled"}
-        
-        logger.info(f"Starting AI schedule optimization for semester {semester_id}")
-        
-        # Get all schedules for the semester
-        schedules = self.db.query(Schedule).filter(
-            Schedule.semester_id == semester_id
-        ).all()
-        
-        if not schedules:
-            return {"status": "error", "message": "No schedules found"}
-        
-        # Prepare data for AI
-        schedule_data = self._prepare_schedule_data(schedules)
-        
-        # Get AI recommendations
-        try:
-            recommendations = self._get_ai_recommendations(
-                schedule_data,
-                priority,
-            )
-            
-            # Apply recommendations
-            applied = self._apply_recommendations(recommendations)
-            
-            return {
-                "status": "success",
-                "applied_changes": applied,
-                "statistics": self._get_optimization_stats(semester_id),
-            }
-        except Exception as e:
-            logger.error(f"AI optimization failed: {str(e)}")
-            return {"status": "error", "message": str(e)}
+            return {"suggestions": [], "reason": "AI service not enabled"}
 
-    def resolve_conflict(
-        self,
-        conflict_id: int,
+        prompt = f"""
+        You are a schedule optimization expert. Analyze the following schedule data
+        and suggest improvements:
+
+        Current Load:
+        - Total classes: {current_load.get('total_classes')}
+        - Average room utilization: {current_load.get('room_utilization')}%
+        - Average instructor load: {current_load.get('avg_instructor_load')} hours
+        - Conflicts detected: {current_load.get('conflicts')}
+
+        Constraints:
+        - Working hours: {constraints.get('working_hours')}
+        - Max instructor hours: {constraints.get('max_instructor_hours')}
+        - Min room capacity: {constraints.get('min_room_capacity')}
+
+        Provide 3-5 specific, actionable suggestions to optimize the schedule.
+        Format as a JSON list of strings.
+        """
+
+        try:
+            response = await self.client.chat.completions.create(
+                model="gpt-4",
+                messages=[
+                    {"role": "system", "content": "You are a helpful scheduling expert."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.7,
+                max_tokens=500,
+            )
+
+            content = response.choices[0].message.content
+            # Parse JSON response
+            import json
+            suggestions = json.loads(content)
+            return {"suggestions": suggestions, "model": "gpt-4"}
+        except Exception as e:
+            logger.error(f"Error getting AI suggestions: {e}")
+            return {"suggestions": [], "error": str(e)}
+
+    async def resolve_conflict(
+        self, conflict_description: str, context: Dict
     ) -> Dict:
-        """Get AI suggestions for conflict resolution.
-        
+        """Get AI suggestions for resolving a specific conflict.
+
         Args:
-            conflict_id: Conflict to resolve
-            
+            conflict_description: Description of the conflict
+            context: Additional context about the conflict
+
         Returns:
             Resolution suggestions
         """
         if not self.enabled:
-            return {"status": "disabled", "message": "AI features not enabled"}
-        
-        logger.info(f"Getting AI resolution suggestions for conflict {conflict_id}")
-        
-        conflict = self.db.query(Conflict).filter(
-            Conflict.id == conflict_id
-        ).first()
-        
-        if not conflict:
-            return {"status": "error", "message": "Conflict not found"}
-        
-        schedule = conflict.schedule
-        
-        # Prepare conflict context
-        context = {
-            "conflict_type": conflict.conflict_type,
-            "description": conflict.description,
-            "course": schedule.course.code,
-            "instructor": f"{schedule.instructor.user.first_name} {schedule.instructor.user.last_name}",
-            "room": schedule.room.code,
-            "time": f"{schedule.day_of_week} {schedule.start_time}",
-        }
-        
+            return {"suggestions": [], "reason": "AI service not enabled"}
+
+        prompt = f"""
+        You are a scheduling conflict resolution expert.
+
+        Conflict: {conflict_description}
+
+        Context:
+        - Affected instructors: {context.get('instructors')}
+        - Affected rooms: {context.get('rooms')}
+        - Affected sections: {context.get('sections')}
+        - Current constraints: {context.get('constraints')}
+
+        Provide 4-6 specific solutions to resolve this conflict.
+        For each solution, briefly explain the trade-offs.
+        Format as a JSON array with objects containing 'solution' and 'tradeoffs'.
+        """
+
         try:
-            suggestions = self._get_conflict_suggestions(context)
-            return {
-                "status": "success",
-                "suggestions": suggestions,
-            }
-        except Exception as e:
-            logger.error(f"Failed to get AI suggestions: {str(e)}")
-            return {"status": "error", "message": str(e)}
-
-    def _prepare_schedule_data(self, schedules: List[Schedule]) -> Dict:
-        """Prepare schedule data for AI analysis.
-        
-        Args:
-            schedules: Schedules to prepare
-            
-        Returns:
-            Formatted schedule data
-        """
-        data = {
-            "total_schedules": len(schedules),
-            "instructor_loads": {},
-            "room_utilization": {},
-            "conflicts": 0,
-        }
-        
-        # Instructor loads
-        for schedule in schedules:
-            instructor_id = schedule.instructor_id
-            if instructor_id not in data["instructor_loads"]:
-                data["instructor_loads"][instructor_id] = 0
-            data["instructor_loads"][instructor_id] += schedule.course.hours_per_week
-        
-        # Room utilization
-        for schedule in schedules:
-            room_id = schedule.room_id
-            if room_id not in data["room_utilization"]:
-                data["room_utilization"][room_id] = 0
-            data["room_utilization"][room_id] += 1
-        
-        # Conflicts
-        data["conflicts"] = sum(1 for s in schedules if s.has_conflict)
-        
-        return data
-
-    def _get_ai_recommendations(
-        self,
-        data: Dict,
-        priority: str,
-    ) -> List[Dict]:
-        """Get AI recommendations for schedule optimization.
-        
-        Args:
-            data: Schedule data
-            priority: Optimization priority
-            
-        Returns:
-            List of recommendations
-        """
-        prompt = f"""
-        Analyze the following schedule data and provide recommendations for optimization.
-        Priority: {priority}
-        
-        Data:
-        {data}
-        
-        Please provide specific recommendations as JSON with:
-        - schedule_id: ID of schedule to change
-        - action: what to change (move_time, move_room, reassign_instructor)
-        - reason: why this would help
-        - impact: expected impact (e.g., "reduces instructor overload by 2 hours")
-        """
-        
-        # This is a placeholder - real implementation would use OpenAI API
-        recommendations = [
-            {
-                "action": "balance_instructor_load",
-                "reason": "Some instructors are overloaded",
-                "impact": "More balanced workload distribution",
-            }
-        ]
-        
-        return recommendations
-
-    def _apply_recommendations(self, recommendations: List[Dict]) -> int:
-        """Apply AI recommendations to the schedule.
-        
-        Args:
-            recommendations: Recommendations to apply
-            
-        Returns:
-            Number of changes applied
-        """
-        applied = 0
-        
-        for rec in recommendations:
-            try:
-                if rec["action"] == "balance_instructor_load":
-                    applied += self._balance_instructor_loads()
-            except Exception as e:
-                logger.warning(f"Failed to apply recommendation: {str(e)}")
-        
-        return applied
-
-    def _balance_instructor_loads(self) -> int:
-        """Balance instructor workloads across the semester.
-        
-        Returns:
-            Number of changes made
-        """
-        # This is a simplified implementation
-        instructors = self.db.query(Instructor).all()
-        changes = 0
-        
-        for instructor in instructors:
-            load = sum(
-                s.course.hours_per_week for s in instructor.schedules
+            response = await self.client.chat.completions.create(
+                model="gpt-4",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are an expert in scheduling and conflict resolution.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.7,
+                max_tokens=800,
             )
-            
-            if load > instructor.max_hours_per_week:
-                # Try to reduce load (simplified)
-                excess = load - instructor.max_hours_per_week
-                logger.info(
-                    f"Instructor {instructor.id} load reduced by {excess} hours"
-                )
-                changes += 1
-        
-        return changes
 
-    def _get_conflict_suggestions(self, context: Dict) -> List[str]:
-        """Get AI suggestions for conflict resolution.
-        
-        Args:
-            context: Conflict context
-            
-        Returns:
-            List of suggestions
-        """
-        prompt = f"""
-        A schedule conflict has been detected with these details:
-        {context}
-        
-        Provide 3 specific, actionable suggestions to resolve this conflict.
-        """
-        
-        # Placeholder suggestions
-        suggestions = [
-            "Move the course to a different time slot",
-            "Assign a different instructor",
-            "Use a larger classroom",
-        ]
-        
-        return suggestions
+            content = response.choices[0].message.content
+            import json
+            solutions = json.loads(content)
+            return {"solutions": solutions, "model": "gpt-4"}
+        except Exception as e:
+            logger.error(f"Error resolving conflict: {e}")
+            return {"solutions": [], "error": str(e)}
 
-    def _get_optimization_stats(self, semester_id: int) -> Dict:
-        """Get optimization statistics.
-        
-        Args:
-            semester_id: Semester to analyze
-            
-        Returns:
-            Statistics dictionary
-        """
-        schedules = self.db.query(Schedule).filter(
-            Schedule.semester_id == semester_id
-        ).all()
-        
-        total_conflicts = sum(1 for s in schedules if s.has_conflict)
-        
-        return {
-            "total_schedules": len(schedules),
-            "total_conflicts": total_conflicts,
-            "conflict_rate": (total_conflicts / max(len(schedules), 1)) * 100,
-        }
+    async def generate_report_summary(
+        self, report_data: Dict
+    ) -> str:
+        """Generate AI-powered summary of scheduling report.
 
-    def generate_insights(
-        self,
-        semester_id: int,
-    ) -> Dict:
-        """Generate AI insights about the schedule.
-        
         Args:
-            semester_id: Semester to analyze
-            
+            report_data: Report data to summarize
+
         Returns:
-            Insights dictionary
+            AI-generated summary
         """
         if not self.enabled:
-            return {"status": "disabled", "message": "AI features not enabled"}
-        
-        logger.info(f"Generating AI insights for semester {semester_id}")
-        
-        schedules = self.db.query(Schedule).filter(
-            Schedule.semester_id == semester_id
-        ).all()
-        
-        insights = {
-            "total_schedules": len(schedules),
-            "quality_score": self._calculate_quality_score(schedules),
-            "recommendations": [
-                "Consider spreading classes throughout the week",
-                "Some instructors might be overloaded",
-                "Review room utilization efficiency",
-            ],
-        }
-        
-        return insights
+            return "AI service not enabled"
 
-    def _calculate_quality_score(self, schedules: List[Schedule]) -> float:
-        """Calculate overall schedule quality score.
-        
-        Args:
-            schedules: Schedules to analyze
-            
-        Returns:
-            Quality score 0-100
+        prompt = f"""
+        Generate a concise executive summary of the following scheduling report:
+
+        Total Classes: {report_data.get('total_classes')}
+        Total Instructors: {report_data.get('total_instructors')}
+        Room Utilization: {report_data.get('room_utilization')}%
+        Average Class Size: {report_data.get('avg_class_size')}
+        Conflicts: {report_data.get('conflicts')}
+        Peak Hours: {report_data.get('peak_hours')}
+
+        Key Metrics:
+        {report_data.get('metrics')}
+
+        Provide a 3-4 sentence professional summary highlighting key insights.
         """
-        if not schedules:
-            return 0.0
-        
-        conflict_count = sum(1 for s in schedules if s.has_conflict)
-        conflict_penalty = (conflict_count / len(schedules)) * 50
-        
-        score = 100 - conflict_penalty
-        return max(0.0, min(100.0, score))
+
+        try:
+            response = await self.client.chat.completions.create(
+                model="gpt-3.5-turbo",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a professional report analyst.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.5,
+                max_tokens=300,
+            )
+
+            return response.choices[0].message.content
+        except Exception as e:
+            logger.error(f"Error generating summary: {e}")
+            return f"Error generating summary: {str(e)}"
+
+    async def predict_scheduling_challenges(
+        self, semester_data: Dict
+    ) -> List[str]:
+        """Predict potential scheduling challenges for an upcoming semester.
+
+        Args:
+            semester_data: Semester information and constraints
+
+        Returns:
+            List of predicted challenges
+        """
+        if not self.enabled:
+            return []
+
+        prompt = f"""
+        Based on the following semester data, predict potential scheduling challenges:
+
+        Semester: {semester_data.get('semester')}
+        Total Courses: {semester_data.get('total_courses')}
+        Total Instructors: {semester_data.get('total_instructors')}
+        Total Students: {semester_data.get('total_students')}
+        Available Rooms: {semester_data.get('total_rooms')}
+        Constraints: {semester_data.get('constraints')}
+
+        List 5-7 specific challenges that are likely to arise.
+        Format as a JSON array of strings.
+        """
+
+        try:
+            response = await self.client.chat.completions.create(
+                model="gpt-4",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "You are a scheduling expert with years of experience.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0.7,
+                max_tokens=600,
+            )
+
+            content = response.choices[0].message.content
+            import json
+            challenges = json.loads(content)
+            return challenges
+        except Exception as e:
+            logger.error(f"Error predicting challenges: {e}")
+            return []
